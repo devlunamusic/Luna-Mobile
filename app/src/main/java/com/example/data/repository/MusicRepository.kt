@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import com.example.data.local.ClearedListeningTimeEntity
 import com.example.data.local.DownloadedTrackEntity
 import com.example.data.local.HistoryEntryEntity
 import com.example.data.local.LikedSongEntity
@@ -36,6 +37,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -56,6 +59,7 @@ class MusicRepository(
     )
 
     private val streamScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val historyMutex = Mutex()
     private val streamCache = ConcurrentHashMap<String, CachedStream>()
     private val inFlightStreams = ConcurrentHashMap<String, Deferred<Result<ResolvedStream>>>()
     private val musicVideoIdCache = android.util.LruCache<String, String>(40)
@@ -116,6 +120,7 @@ class MusicRepository(
     val likedSongs: Flow<List<LikedSongEntity>> = dao.observeLikedSongs()
     val likedSongIds: Flow<Set<String>> = dao.observeLikedSongIds().map { it.toSet() }
     val history: Flow<List<HistoryEntryEntity>> = dao.observeHistory()
+    val clearedListeningTime: Flow<List<ClearedListeningTimeEntity>> = dao.observeClearedListeningTime()
     val playlists: Flow<List<LocalPlaylistEntity>> = dao.observePlaylists()
     val allPlaylistTracks: Flow<List<PlaylistTrackEntity>> = dao.observeAllPlaylistTracks()
     val subscribedArtists: Flow<List<SubscribedArtistEntity>> = dao.observeSubscribedArtists()
@@ -471,38 +476,93 @@ class MusicRepository(
         }
     }
 
-    suspend fun recordPlayback(track: Track) {
-        if (userPreferences.isListenHistoryPaused()) return
-        val existing = dao.getHistoryEntry(track.id)
-        val incomingThumb = track.thumbnailUrl.trim()
-        val isIncomingRemote = incomingThumb.isNotBlank() &&
-            !incomingThumb.startsWith("file://", ignoreCase = true) &&
-            !incomingThumb.startsWith("/")
-        val existingThumb = existing?.thumbnailUrl?.trim().orEmpty()
-        val isExistingRemote = existingThumb.isNotBlank() &&
-            !existingThumb.startsWith("file://", ignoreCase = true) &&
-            !existingThumb.startsWith("/")
-        val bestThumb = when {
-            isIncomingRemote && (!incomingThumb.contains("i.ytimg.com/") || !isExistingRemote) ->
-                InnerTubeClient.upgradeArtworkUrl(incomingThumb)
-            isExistingRemote -> InnerTubeClient.upgradeArtworkUrl(existingThumb)
-            else -> InnerTubeClient.resolveRemoteArtworkUrl(track.id, incomingThumb)
+    suspend fun recordPlayback(track: Track, knownDurationMs: Long = 0L) {
+        historyMutex.withLock {
+            if (userPreferences.isListenHistoryPaused()) return
+            val existingHistory = dao.getHistoryEntry(track.id)
+            val incomingThumb = track.thumbnailUrl.trim()
+            val isIncomingRemote = incomingThumb.isNotBlank() &&
+                !incomingThumb.startsWith("file://", ignoreCase = true) &&
+                !incomingThumb.startsWith("/")
+            val existingThumb = existingHistory?.thumbnailUrl?.trim().orEmpty()
+            val isExistingRemote = existingThumb.isNotBlank() &&
+                !existingThumb.startsWith("file://", ignoreCase = true) &&
+                !existingThumb.startsWith("/")
+            val bestThumb = when {
+                isIncomingRemote && (!incomingThumb.contains("i.ytimg.com/") || !isExistingRemote) ->
+                    InnerTubeClient.upgradeArtworkUrl(incomingThumb)
+                isExistingRemote -> InnerTubeClient.upgradeArtworkUrl(existingThumb)
+                else -> InnerTubeClient.resolveRemoteArtworkUrl(track.id, incomingThumb)
+            }
+            val resolvedDurationMs = when {
+                knownDurationMs > 0L -> knownDurationMs
+                track.durationMs > 0L -> track.durationMs
+                else -> existingHistory?.durationMs ?: 0L
+            }
+            dao.upsertHistoryEntry(
+                HistoryEntryEntity(
+                    id = track.id,
+                    title = track.title,
+                    artist = track.artist,
+                    artistId = track.artistId,
+                    album = track.album,
+                    albumId = track.albumId,
+                    thumbnailUrl = bestThumb,
+                    durationMs = resolvedDurationMs,
+                    listenedDurationMs = existingHistory?.listenedDurationMs ?: 0L,
+                    isExplicit = track.isExplicit,
+                    playCount = (existingHistory?.playCount ?: 0) + 1,
+                    lastPlayedAt = System.currentTimeMillis(),
+                ),
+            )
         }
-        dao.upsertHistoryEntry(
-            HistoryEntryEntity(
-                id = track.id,
-                title = track.title,
-                artist = track.artist,
-                artistId = track.artistId,
-                album = track.album,
-                albumId = track.albumId,
-                thumbnailUrl = bestThumb,
-                durationMs = if (track.durationMs > 0L) track.durationMs else (existing?.durationMs ?: 0L),
-                isExplicit = track.isExplicit,
-                playCount = (existing?.playCount ?: 0) + 1,
-                lastPlayedAt = System.currentTimeMillis(),
-            ),
-        )
+    }
+
+    suspend fun addListenedDuration(
+        track: Track,
+        deltaMs: Long,
+        knownDurationMs: Long = 0L,
+    ) {
+        if (deltaMs <= 0L && knownDurationMs <= 0L) return
+        historyMutex.withLock {
+            if (userPreferences.isListenHistoryPaused()) return
+            val safeDelta = deltaMs.coerceAtLeast(0L)
+            val nowMs = System.currentTimeMillis()
+            val existingHistory = dao.getHistoryEntry(track.id)
+            if (existingHistory != null) {
+                val updatedTrackDuration = when {
+                    knownDurationMs > 0L -> knownDurationMs
+                    existingHistory.durationMs > 0L -> existingHistory.durationMs
+                    else -> track.durationMs.coerceAtLeast(0L)
+                }
+                val updatedListened = existingHistory.listenedDurationMs.coerceAtLeast(0L) + safeDelta
+                val updatedLastPlayedAt = if (safeDelta > 0L) {
+                    maxOf(existingHistory.lastPlayedAt, nowMs)
+                } else {
+                    existingHistory.lastPlayedAt
+                }
+                if (updatedTrackDuration != existingHistory.durationMs ||
+                    updatedListened != existingHistory.listenedDurationMs ||
+                    updatedLastPlayedAt != existingHistory.lastPlayedAt
+                ) {
+                    dao.upsertHistoryEntry(
+                        existingHistory.copy(
+                            durationMs = updatedTrackDuration,
+                            listenedDurationMs = updatedListened,
+                            lastPlayedAt = updatedLastPlayedAt,
+                        ),
+                    )
+                }
+            } else if (safeDelta > 0L) {
+                // Track was cleared/deleted from history mid-playback: preserve only the listened duration
+                dao.insertClearedListeningTime(
+                    ClearedListeningTimeEntity(
+                        durationMs = safeDelta,
+                        recordedAt = nowMs,
+                    ),
+                )
+            }
+        }
     }
 
     suspend fun createPlaylist(name: String, description: String = ""): LocalPlaylistEntity {
@@ -622,7 +682,34 @@ class MusicRepository(
 
     suspend fun clearRecentSearches() = dao.clearRecentSearches()
 
-    suspend fun deleteHistoryEntry(trackId: String) = dao.deleteHistoryEntry(trackId)
+    suspend fun deleteHistoryEntry(trackId: String) = historyMutex.withLock {
+        val existing = dao.getHistoryEntry(trackId)
+        if (existing != null && existing.listenedDurationMs > 0L) {
+            dao.insertClearedListeningTime(
+                ClearedListeningTimeEntity(
+                    durationMs = existing.listenedDurationMs,
+                    recordedAt = existing.lastPlayedAt,
+                ),
+            )
+        }
+        dao.deleteHistoryEntry(trackId)
+    }
 
-    suspend fun clearHistory() = dao.clearHistory()
+    suspend fun clearHistory() = historyMutex.withLock {
+        val entries = dao.getAllHistoryEntries()
+        val preserved = entries.mapNotNull { entry ->
+            if (entry.listenedDurationMs > 0L) {
+                ClearedListeningTimeEntity(
+                    durationMs = entry.listenedDurationMs,
+                    recordedAt = entry.lastPlayedAt,
+                )
+            } else {
+                null
+            }
+        }
+        if (preserved.isNotEmpty()) {
+            dao.insertClearedListeningTimes(preserved)
+        }
+        dao.clearHistory()
+    }
 }

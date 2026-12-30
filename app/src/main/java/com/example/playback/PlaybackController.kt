@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -69,6 +70,9 @@ class PlaybackController(
     private val skippedSegmentsForTrack = mutableSetOf<Long>()
     private var lastSponsorTrackId: String? = null
     private var lastRecordedTrackId: String? = null
+    private var activeListeningTrack: Track? = null
+    private var activeListeningLastTickMs: Long = 0L
+    private var pendingListenedMs: Long = 0L
     private var lastHandledEndedTrackKey: String? = null
     private var hasRestored = false
     private val failedSourcesForTrack = mutableSetOf<String>()
@@ -124,7 +128,49 @@ class PlaybackController(
         }
     }
 
+    private fun sampleListeningDelta(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+        if (activeListeningTrack == null) return
+        val prev = activeListeningLastTickMs
+        if (prev > 0L) {
+            val delta = (nowElapsedMs - prev).coerceIn(0L, 2_000L)
+            pendingListenedMs += delta
+        }
+        activeListeningLastTickMs = nowElapsedMs
+    }
+
+    private fun flushListeningProgress(
+        keepTicking: Boolean,
+        knownDurationMs: Long = 0L,
+    ) {
+        val controller = mediaController
+        val track = activeListeningTrack
+        if (track != null && activeListeningLastTickMs > 0L) {
+            sampleListeningDelta()
+        }
+        val deltaToSave = pendingListenedMs
+        pendingListenedMs = 0L
+        if (!keepTicking) {
+            activeListeningLastTickMs = 0L
+        }
+        if (track == null) return
+        val dur = knownDurationMs.takeIf { it > 0L }
+            ?: controller?.takeIf { it.currentMediaItem?.mediaId == track.id }?.duration?.takeIf { it > 0L }
+            ?: _state.value.takeIf { it.currentTrack?.id == track.id }?.durationMs?.takeIf { it > 0L }
+            ?: 0L
+        if (deltaToSave > 0L || dur > 0L) {
+            scope.launch {
+                repository.addListenedDuration(
+                    track = track,
+                    deltaMs = deltaToSave,
+                    knownDurationMs = dur,
+                )
+            }
+        }
+    }
+
     fun persistCurrentState() {
+        val isPlayingNow = mediaController?.isPlaying == true && isControllerBoundToCurrentTrack(mediaController)
+        flushListeningProgress(keepTicking = isPlayingNow)
         val s = _state.value
         val track = s.currentTrack ?: return
         val pos = mediaController?.currentPosition?.takeIf { it > 0L } ?: s.positionMs
@@ -203,10 +249,12 @@ class PlaybackController(
                 return
             }
             val stillBuffering = controller?.playbackState == Player.STATE_BUFFERING
+            val dur = controller?.duration?.takeIf { it > 0L } ?: _state.value.durationMs
             _state.update {
                 it.copy(
                     isPlaying = isPlaying,
                     isBuffering = if (isPlaying) false else stillBuffering,
+                    durationMs = dur.takeIf { d -> d > 0L } ?: it.durationMs,
                 )
             }
             if (isPlaying) {
@@ -214,12 +262,21 @@ class PlaybackController(
                 transientRetryCount = 0
                 endTransition()
                 val track = _state.value.currentTrack
-                if (track != null && lastRecordedTrackId != track.id) {
-                    lastRecordedTrackId = track.id
-                    scope.launch {
-                        repository.recordPlayback(track)
+                if (track != null) {
+                    if (activeListeningTrack != null && activeListeningTrack?.id != track.id) {
+                        flushListeningProgress(keepTicking = false)
+                    }
+                    activeListeningTrack = if (dur > 0L && track.durationMs <= 0L) track.copy(durationMs = dur) else track
+                    activeListeningLastTickMs = SystemClock.elapsedRealtime()
+                    if (lastRecordedTrackId != track.id) {
+                        lastRecordedTrackId = track.id
+                        scope.launch {
+                            repository.recordPlayback(track, knownDurationMs = dur)
+                        }
                     }
                 }
+            } else {
+                flushListeningProgress(keepTicking = false, knownDurationMs = dur)
             }
             persistCurrentState()
         }
@@ -239,7 +296,14 @@ class PlaybackController(
                     durationMs = dur,
                 )
             }
+            val active = activeListeningTrack
+            val current = _state.value.currentTrack
+            if (playbackState == Player.STATE_READY && dur > 0L && active != null && active.id == current?.id && active.durationMs != dur) {
+                activeListeningTrack = active.copy(durationMs = dur)
+                flushListeningProgress(keepTicking = playingNow, knownDurationMs = dur)
+            }
             if (playbackState == Player.STATE_ENDED) {
+                flushListeningProgress(keepTicking = false, knownDurationMs = dur)
                 handleTrackEnded()
             }
         }
@@ -248,6 +312,7 @@ class PlaybackController(
             if (!isControllerBoundToCurrentTrack(mediaController)) {
                 return
             }
+            flushListeningProgress(keepTicking = false)
             val httpCode = extractHttpStatusCode(error)
             val currentTrack = _state.value.currentTrack
             val isBadHttp = error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS || httpCode != null
@@ -341,7 +406,21 @@ class PlaybackController(
                             )
                         }
                         if (playingNow) {
-                            val currentId = _state.value.currentTrack?.id
+                            val currentTrack = _state.value.currentTrack
+                            val currentId = currentTrack?.id
+                            if (currentTrack != null) {
+                                if (activeListeningTrack?.id != currentTrack.id) {
+                                    flushListeningProgress(keepTicking = false)
+                                    activeListeningTrack = if (dur > 0L && currentTrack.durationMs <= 0L) {
+                                        currentTrack.copy(durationMs = dur)
+                                    } else {
+                                        currentTrack
+                                    }
+                                    activeListeningLastTickMs = SystemClock.elapsedRealtime()
+                                } else {
+                                    sampleListeningDelta()
+                                }
+                            }
                             if (PlayerAudioRuntimeBridge.currentSettings.useSponsorBlock && currentId != null) {
                                 val segments = sponsorBlockCache[currentId]
                                 if (!segments.isNullOrEmpty()) {
@@ -425,6 +504,7 @@ class PlaybackController(
             _state.update { it.copy(isBuffering = false, isPlaying = false) }
             return
         }
+        flushListeningProgress(keepTicking = false)
         if (!isAutoAdvance && !isRetry) {
             consecutiveAutoSkipFailures = 0
             transientRetryCount = 0
@@ -486,7 +566,7 @@ class PlaybackController(
         loadJob?.cancel()
         loadJob = scope.launch {
             // Reset so replaying a track cleanly records once audio actually starts
-            if (lastRecordedTrackId == track.id) lastRecordedTrackId = null
+            if (!isRetry && lastRecordedTrackId == track.id) lastRecordedTrackId = null
 
             // Resolve playable stream (local offline file / cached / prefetched first, then InnerTube/NewPipe)
             val streamResult = repository.resolveAudioStreamUrl(
@@ -913,6 +993,7 @@ class PlaybackController(
             return snapshot.currentTrack != null
         }
 
+        flushListeningProgress(keepTicking = false)
         loadJob?.cancel()
         autoContinueJob?.cancel()
         expandQueueJob?.cancel()
@@ -1117,6 +1198,7 @@ class PlaybackController(
     }
 
     fun release() {
+        flushListeningProgress(keepTicking = false)
         positionJob?.cancel()
         loadJob?.cancel()
         expandQueueJob?.cancel()

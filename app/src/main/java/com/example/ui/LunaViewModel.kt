@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.data.local.ClearedListeningTimeEntity
 import com.example.data.local.ContentSettings
 import com.example.data.local.DownloadedTrackEntity
 import com.example.data.local.HistoryEntryEntity
@@ -271,6 +272,9 @@ class LunaViewModel(
     ) { list, rule ->
         list.filterNot { isEntityHidden(it.id, it.isExplicit, rule) }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val clearedListeningTime: StateFlow<List<ClearedListeningTimeEntity>> = repository.clearedListeningTime
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val playlists: StateFlow<List<LocalPlaylistEntity>> = repository.playlists
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())

@@ -207,6 +207,7 @@ private fun LunaRootApp(
     val homeFeedState by viewModel.homeFeedState.collectAsStateWithLifecycle()
     val isOffline by viewModel.isOffline.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
+    val clearedListeningTime by viewModel.clearedListeningTime.collectAsStateWithLifecycle()
     val likedSongs by viewModel.likedSongs.collectAsStateWithLifecycle()
     val likedSongIds by viewModel.likedSongIds.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
@@ -635,6 +636,7 @@ private fun LunaRootApp(
         ) {
             ListeningStatsScreen(
                 history = history,
+                clearedListeningTime = clearedListeningTime,
                 bottomContentPadding = navBarBottomInset + if (playbackState.currentTrack != null) 96.dp else 28.dp,
                 hasMiniPlayer = playbackState.currentTrack != null,
                 onClose = { isStatsOpen = false },

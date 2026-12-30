@@ -42,6 +42,7 @@ data class HistoryEntryEntity(
     val albumId: String?,
     val thumbnailUrl: String,
     val durationMs: Long,
+    val listenedDurationMs: Long = 0L,
     val isExplicit: Boolean,
     val playCount: Int = 1,
     val lastPlayedAt: Long = System.currentTimeMillis(),
@@ -59,6 +60,13 @@ data class HistoryEntryEntity(
         sourceLabel = "Recently Played",
     )
 }
+
+@Entity(tableName = "cleared_listening_time")
+data class ClearedListeningTimeEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val durationMs: Long,
+    val recordedAt: Long = System.currentTimeMillis(),
+)
 
 @Entity(tableName = "local_playlists")
 data class LocalPlaylistEntity(

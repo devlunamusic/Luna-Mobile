@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.local.ClearedListeningTimeEntity
 import com.example.data.local.HistoryEntryEntity
 import com.example.data.model.Track
 import com.example.ui.components.StarfieldOverlay
@@ -130,6 +131,7 @@ private val DonutSliceColors = listOf(
 @Composable
 fun ListeningStatsScreen(
     history: List<HistoryEntryEntity>,
+    clearedListeningTime: List<ClearedListeningTimeEntity> = emptyList(),
     bottomContentPadding: Dp,
     hasMiniPlayer: Boolean,
     onClose: () -> Unit,
@@ -148,8 +150,8 @@ fun ListeningStatsScreen(
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 90 }
     }
 
-    val stats = remember(history, selectedRange) {
-        computeStats(history, selectedRange)
+    val stats = remember(history, clearedListeningTime, selectedRange) {
+        computeStats(history, clearedListeningTime, selectedRange)
     }
 
     val bgColor = MaterialTheme.colorScheme.background
@@ -321,7 +323,7 @@ fun ListeningStatsScreen(
                 }
             }
 
-            if (stats.entries.isEmpty()) {
+            if (stats.entries.isEmpty() && stats.totalMs <= 0L) {
                 item(key = "stats_empty") {
                     Column(
                         modifier = Modifier
@@ -409,6 +411,33 @@ fun ListeningStatsScreen(
                         )
                     }
                 }
+
+                if (stats.entries.isEmpty()) {
+                    item(key = "stats_history_cleared_note") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.stats_empty_title),
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontFamily = DotoFontFamily,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Black,
+                                ),
+                                color = primaryText,
+                            )
+                            Text(
+                                text = stringResource(R.string.stats_empty_sub),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = secondaryText,
+                            )
+                        }
+                    }
+                } else {
 
                 // Your Favourite Artist card
                 stats.favouriteArtist?.let { favArtist ->
@@ -549,7 +578,7 @@ fun ListeningStatsScreen(
                                 )
                                 Spacer(Modifier.height(3.dp))
                                 val timesLabel = if (favSong.playCount == 1) "1 time" else "${favSong.playCount} times"
-                                val songTotalMs = favSong.durationMs.coerceAtLeast(30_000L) * favSong.playCount.coerceAtLeast(1)
+                                val songTotalMs = favSong.listenedDurationMs.coerceAtLeast(0L)
                                 Text(
                                     text = "$timesLabel • ${formatListeningTime(songTotalMs)}",
                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
@@ -612,7 +641,13 @@ fun ListeningStatsScreen(
                     )
                 }
 
-                items(stats.entries.sortedByDescending { it.playCount }, key = { "stat_song_${it.id}" }) { entry ->
+                items(
+                    stats.entries.sortedWith(
+                        compareByDescending<HistoryEntryEntity> { it.playCount }
+                            .thenByDescending { it.listenedDurationMs },
+                    ),
+                    key = { "stat_song_${it.id}" },
+                ) { entry ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -672,6 +707,7 @@ fun ListeningStatsScreen(
                             color = accentBlue,
                         )
                     }
+                }
                 }
             }
         }
@@ -1181,7 +1217,11 @@ private fun ListeningByHourCard(
     }
 }
 
-private fun computeStats(history: List<HistoryEntryEntity>, range: StatsRange): ComputedStats {
+private fun computeStats(
+    history: List<HistoryEntryEntity>,
+    clearedListeningTime: List<ClearedListeningTimeEntity>,
+    range: StatsRange,
+): ComputedStats {
     val now = System.currentTimeMillis()
     val cutoff = range.daysBack?.let { now - it * 24L * 60L * 60L * 1000L }
     val filtered = if (cutoff != null) {
@@ -1189,20 +1229,24 @@ private fun computeStats(history: List<HistoryEntryEntity>, range: StatsRange): 
     } else {
         history
     }
+    val preservedClearedMs = clearedListeningTime
+        .asSequence()
+        .filter { cutoff == null || it.recordedAt >= cutoff }
+        .sumOf { it.durationMs.coerceAtLeast(0L) }
 
     val playsByDay = IntArray(7)
     val playsByHour = IntArray(24)
     val cal = Calendar.getInstance()
 
-    var totalMs = 0L
+    var totalMs = preservedClearedMs
     var totalPlays = 0
     val artistGroups = linkedMapOf<String, MutableList<HistoryEntryEntity>>()
 
     filtered.forEach { entry ->
         val plays = entry.playCount.coerceAtLeast(1)
-        val unitMs = entry.durationMs.coerceAtLeast(30_000L)
+        val listenedMs = entry.listenedDurationMs.coerceAtLeast(0L)
         totalPlays += plays
-        totalMs += unitMs * plays
+        totalMs += listenedMs
 
         cal.timeInMillis = entry.lastPlayedAt
         val dayIdx = (cal.get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY).coerceIn(0, 6)
@@ -1218,7 +1262,7 @@ private fun computeStats(history: List<HistoryEntryEntity>, range: StatsRange): 
 
     val artistStats = artistGroups.map { (name, items) ->
         val artistPlays = items.sumOf { it.playCount.coerceAtLeast(1) }
-        val artistMs = items.sumOf { it.durationMs.coerceAtLeast(30_000L) * it.playCount.coerceAtLeast(1) }
+        val artistMs = items.sumOf { it.listenedDurationMs.coerceAtLeast(0L) }
         val art = items.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty()
         ArtistStat(
             name = name,
@@ -1240,7 +1284,7 @@ private fun computeStats(history: List<HistoryEntryEntity>, range: StatsRange): 
         uniqueSongs = filtered.size,
         uniqueArtists = artistStats.size,
         favouriteArtist = artistStats.firstOrNull(),
-        favouriteSong = filtered.maxByOrNull { it.playCount.coerceAtLeast(1) * 1000L + (it.durationMs / 1000L) },
+        favouriteSong = filtered.maxByOrNull { it.playCount.coerceAtLeast(1) * 10_000L + (it.listenedDurationMs / 1000L) },
         topArtists = artistStats,
         playsByDayOfWeek = playsByDay,
         playsByHour = playsByHour,

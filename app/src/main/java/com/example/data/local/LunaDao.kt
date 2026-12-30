@@ -34,8 +34,21 @@ interface LunaDao {
     @Query("DELETE FROM listening_history WHERE id = :trackId")
     suspend fun deleteHistoryEntry(trackId: String)
 
+    @Query("SELECT * FROM listening_history")
+    suspend fun getAllHistoryEntries(): List<HistoryEntryEntity>
+
     @Query("DELETE FROM listening_history")
     suspend fun clearHistory()
+
+    // Preserved minutes listened from deleted/cleared history entries (durations only, no track stats)
+    @Query("SELECT * FROM cleared_listening_time")
+    fun observeClearedListeningTime(): Flow<List<ClearedListeningTimeEntity>>
+
+    @Insert
+    suspend fun insertClearedListeningTimes(entries: List<ClearedListeningTimeEntity>)
+
+    @Insert
+    suspend fun insertClearedListeningTime(entry: ClearedListeningTimeEntity)
 
     // Playlists
     @Query("SELECT * FROM local_playlists ORDER BY createdAt DESC")
