@@ -1,0 +1,250 @@
+name: Build Luna Music APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Optional version name (e.g. 1.0.1). Leave blank to auto-generate."
+        required: false
+        type: string
+      create_release:
+        description: "Publish a GitHub Release with the APK attached"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Android SDK 37 and licenses
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "Using Android SDK at: $SDK_ROOT"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK not found!"
+            exit 1
+          fi
+
+          if [ ! -w "$SDK_ROOT" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$SDK_ROOT"
+          fi
+
+          mkdir -p "$SDK_ROOT/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK_ROOT/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK_ROOT/licenses/android-sdk-preview-license"
+          printf "\n33b6a2b64607f11b759f320ef9dff4ae5c47d97a\n" > "$SDK_ROOT/licenses/google-gdk-license"
+
+          SDKM=$(command -v sdkmanager || find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n1 || true)
+          if [ -n "$SDKM" ]; then
+            echo "Using sdkmanager: $SDKM"
+            if [ ! -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -d "$SDK_ROOT/platforms/android-37" ]; then
+              yes | "$SDKM" --sdk_root="$SDK_ROOT" --install "platforms;android-37.0" "build-tools;37.0.0" || true
+            fi
+          fi
+          ls -la "$SDK_ROOT/platforms"
+
+      - name: Restore fallback CI debug keystore
+        uses: actions/cache@v4
+        with:
+          path: .ci-fallback-debug.keystore
+          key: luna-ci-debug-keystore-v1-${{ github.repository_id }}
+
+      - name: Resolve app version and signing files
+        id: meta
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          [ -f .env ] || cp .env.example .env
+
+          HAS_RELEASE="false"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            HAS_RELEASE="true"
+            echo "Release signing secrets detected; skipping debug.keystore check."
+          fi
+
+          if [ "$HAS_RELEASE" != "true" ]; then
+            # Prefer committed/secret deterministic keystore so CI matches AI Studio APK signatures
+            if [ ! -f debug.keystore ]; then
+              FOUND_KS=$(find . -maxdepth 3 -type f -name "debug.keystore" -not -path "./.git/*" | head -n1 || true)
+              FOUND_B64=$(find . -maxdepth 3 -type f -name "debug.keystore.base64" -not -path "./.git/*" | head -n1 || true)
+
+              if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+                echo "Decoding debug.keystore from DEBUG_KEYSTORE_BASE64 secret..."
+                printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
+              elif [ -n "$FOUND_KS" ] && [ -s "$FOUND_KS" ]; then
+                echo "Using existing debug keystore at: $FOUND_KS"
+                cp "$FOUND_KS" debug.keystore
+              elif [ -n "$FOUND_B64" ] && [ -s "$FOUND_B64" ]; then
+                echo "Decoding debug.keystore from: $FOUND_B64"
+                tr -d '\r\n ' < "$FOUND_B64" | base64 -d > debug.keystore
+              elif [ -s .ci-fallback-debug.keystore ]; then
+                echo "::warning::Neither debug.keystore.base64 nor DEBUG_KEYSTORE_BASE64 secret was found; reusing cached CI debug keystore."
+                cp .ci-fallback-debug.keystore debug.keystore
+              else
+                echo "::warning::Neither debug.keystore.base64 nor DEBUG_KEYSTORE_BASE64 secret was found; generating a fallback CI debug keystore. To match AI Studio update signatures, push debug.keystore.base64 or add DEBUG_KEYSTORE_BASE64 to GitHub Repository Secrets."
+                keytool -genkeypair -noprompt \
+                  -keystore .ci-fallback-debug.keystore \
+                  -storepass android \
+                  -alias androiddebugkey \
+                  -keypass android \
+                  -keyalg RSA \
+                  -keysize 2048 \
+                  -validity 10000 \
+                  -dname "CN=Android Debug,O=Android,C=US"
+                cp .ci-fallback-debug.keystore debug.keystore
+              fi
+            fi
+
+            if [ ! -s debug.keystore ]; then
+              echo "ERROR: debug.keystore is empty after decoding."
+              exit 1
+            fi
+            if ! KEYTOOL_OUT=$(keytool -list -keystore debug.keystore -storepass android 2>&1); then
+              echo "ERROR: debug.keystore failed keytool validation:"
+              echo "$KEYTOOL_OUT"
+              echo "Fix: Re-push a valid debug.keystore.base64 or update secrets.DEBUG_KEYSTORE_BASE64."
+              exit 1
+            fi
+            echo "debug.keystore SHA-256:"
+            echo "$KEYTOOL_OUT" | grep -i "SHA-256" || true
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+            VERSION_NAME="${RAW_TAG#v}"
+            TAG_NAME="${RAW_TAG}"
+            SHOULD_RELEASE="true"
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            if [ -n "${{ inputs.version_name }}" ]; then
+              VERSION_NAME="${{ inputs.version_name }}"
+              VERSION_NAME="${VERSION_NAME#v}"
+            else
+              VERSION_NAME="1.0.${{ github.run_number }}"
+            fi
+            TAG_NAME="v${VERSION_NAME}"
+            if [ "${{ inputs.create_release }}" == "false" ]; then
+              SHOULD_RELEASE="false"
+            else
+              SHOULD_RELEASE="true"
+            fi
+          elif [ "${{ github.event_name }}" == "push" ]; then
+            VERSION_NAME="1.0.${{ github.run_number }}"
+            TAG_NAME="v${VERSION_NAME}"
+            SHOULD_RELEASE="true"
+          else
+            VERSION_NAME="1.0.${{ github.run_number }}"
+            TAG_NAME="v${VERSION_NAME}"
+            SHOULD_RELEASE="false"
+          fi
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build APK
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          mkdir -p dist
+
+          run_gradle() {
+            local task="$1"
+            set +e
+            ./gradlew "$task" --no-daemon --no-configuration-cache --stacktrace --console=plain \
+              -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+              -Dorg.gradle.workers.max=2 \
+              -PlunaVersionCode="${{ steps.meta.outputs.version_code }}" \
+              -PlunaVersionName="${{ steps.meta.outputs.version_name }}" \
+              -PlunaGithubRepo="${{ github.repository }}" 2>&1 | tee gradle_build.log
+            local status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -ne 0 ]; then
+              echo "### Gradle Build Failure Summary" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              awk '/FAILURE: Build failed/,/\* Try:/' gradle_build.log | head -n 60 >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              exit "$status"
+            fi
+          }
+
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
+            run_gradle ":app:assembleRelease"
+            rm -f "$KEYSTORE_PATH"
+            APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
+            cp "$APK_SRC" "dist/LunaMusic-v${{ steps.meta.outputs.version_name }}-release.apk"
+          else
+            run_gradle ":app:assembleDebug"
+            APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n1)
+            cp "$APK_SRC" "dist/LunaMusic-v${{ steps.meta.outputs.version_name }}.apk"
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunaMusic-v${{ steps.meta.outputs.version_name }}
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with APK
+        if: ${{ steps.meta.outputs.should_release == 'true' && github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag_name }}"
+          APK_FILE=$(ls dist/*.apk | head -n1)
+          if [ -z "$APK_FILE" ] || [ ! -f "$APK_FILE" ]; then
+            echo "No APK found in dist/ to publish."
+            exit 1
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK_FILE}" --clobber
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            gh release create "${TAG}" "${APK_FILE}" \
+              --title "Luna Music ${TAG}" \
+              --generate-notes \
+              --latest
+          else
+            gh release create "${TAG}" "${APK_FILE}" \
+              --target "${{ github.sha }}" \
+              --title "Luna Music ${TAG}" \
+              --generate-notes \
+              --latest
+          fi
