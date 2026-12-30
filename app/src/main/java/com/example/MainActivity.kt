@@ -246,6 +246,12 @@ private fun LunaRootApp(
         }
     }
 
+    LaunchedEffect(isOffline) {
+        if (isOffline) {
+            canvasRepository.clearActiveSessionCanvas()
+        }
+    }
+
     val isFullPlayerOpen by viewModel.isFullPlayerOpen.collectAsStateWithLifecycle()
     val isLyricsOpen by viewModel.isLyricsOpen.collectAsStateWithLifecycle()
 
@@ -453,24 +459,40 @@ private fun LunaRootApp(
                     onStartRadio = { track -> viewModel.startRadio(track) },
                 )
 
-                LunaTab.LIBRARY -> LibraryScreen(
-                    likedSongs = likedSongs,
-                    downloads = downloads,
-                    playlists = playlists,
-                    allPlaylistTracks = allPlaylistTracks,
-                    subscribedArtists = subscribedArtists,
-                    currentTrackId = playbackState.currentTrack?.id,
-                    bottomContentPadding = bottomPadding,
-                    onTrackClick = { track, queue -> viewModel.playTrack(track, queue) },
-                    onRemoveDownload = { track -> viewModel.removeDownload(track) },
-                    onCreatePlaylist = { name -> viewModel.createPlaylist(name) },
-                    onOpenPlaylist = { pl -> viewModel.openLocalPlaylist(pl) },
-                    onDeletePlaylist = { id -> viewModel.deletePlaylist(id) },
-                    onOpenArtist = { id, type, name ->
-                        viewModel.openCollection(id, type, name)
-                    },
-                    pinnedPlaylistIds = pinnedPlaylistIds,
-                )
+                LunaTab.LIBRARY -> {
+                    val pendingDownloads = remember(downloadProgressMap, downloads) {
+                        val completedIds = downloads.mapTo(HashSet()) { it.id }
+                        downloadProgressMap.values
+                            .filter { prog ->
+                                prog.track != null &&
+                                    prog.trackId !in completedIds &&
+                                    (prog.state == com.example.data.model.DownloadState.DOWNLOADING ||
+                                        prog.state == com.example.data.model.DownloadState.FAILED)
+                            }
+                            .sortedBy { it.state != com.example.data.model.DownloadState.DOWNLOADING }
+                    }
+                    LibraryScreen(
+                        likedSongs = likedSongs,
+                        downloads = downloads,
+                        playlists = playlists,
+                        allPlaylistTracks = allPlaylistTracks,
+                        subscribedArtists = subscribedArtists,
+                        currentTrackId = playbackState.currentTrack?.id,
+                        bottomContentPadding = bottomPadding,
+                        onTrackClick = { track, queue -> viewModel.playTrack(track, queue) },
+                        onRemoveDownload = { track -> viewModel.removeDownload(track) },
+                        onCreatePlaylist = { name -> viewModel.createPlaylist(name) },
+                        onOpenPlaylist = { pl -> viewModel.openLocalPlaylist(pl) },
+                        onDeletePlaylist = { id -> viewModel.deletePlaylist(id) },
+                        onOpenArtist = { id, type, name ->
+                            viewModel.openCollection(id, type, name)
+                        },
+                        pendingDownloads = pendingDownloads,
+                        onRetryDownload = { track -> viewModel.downloadTrackOnly(track) },
+                        onCancelPendingDownload = { trackId -> viewModel.cancelPendingDownload(trackId) },
+                        pinnedPlaylistIds = pinnedPlaylistIds,
+                    )
+                }
             }
         }
 
@@ -845,22 +867,12 @@ private fun LunaRootApp(
                 selectedLyricsProvider = selectedLyricsProvider,
                 isLiked = currentTrack != null && likedSongIds.contains(currentTrack.id),
                 downloadState = dlState,
-                customization = playerCustomization,
+                customization = if (isOffline) playerCustomization.copy(artworkCanvas = false) else playerCustomization,
                 videoEnabled = playerAudioSettings.youtubeVideoPlayer && !playerAudioSettings.lowDataMode && !isOffline,
                 startInVideoMode = playerAudioSettings.startTracksInVideoMode && !playerAudioSettings.lowDataMode && !isOffline,
                 maxVideoHeight = resolvedVideoHeight,
                 resolveCanvas = { trackKey, title, artist ->
-                    val localCanvas = offlineMediaStore.findCanvasFile(trackKey)
-                    if (localCanvas != null) {
-                        com.example.data.model.TrackCanvasResult(
-                            trackKey = trackKey,
-                            appleMusic = com.example.data.model.CanvasMedia(
-                                source = com.example.data.model.CanvasSource.APPLE_MUSIC,
-                                videoUrl = Uri.fromFile(localCanvas).toString(),
-                                isHls = false,
-                            ),
-                        )
-                    } else if (isOffline || playerAudioSettings.lowDataMode) {
+                    if (isOffline || playerAudioSettings.lowDataMode) {
                         com.example.data.model.TrackCanvasResult(trackKey = trackKey)
                     } else {
                         canvasRepository.resolveCanvas(trackKey, title, artist)

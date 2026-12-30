@@ -227,7 +227,7 @@ internal fun FrostedBackdropBlurLayer(
                 modifier = Modifier
                     .matchParentSize()
                     .blur(
-                        radius = 20.3.dp,
+                        radius = 17.25.dp,
                         edgeTreatment = BlurredEdgeTreatment.Rectangle,
                     )
                     .drawBehind {

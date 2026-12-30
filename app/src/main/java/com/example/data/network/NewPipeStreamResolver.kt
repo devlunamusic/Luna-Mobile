@@ -495,6 +495,8 @@ class NewPipeStreamResolver(
             for (stream in audioStreams) {
                 if (!seenUrls.add(stream.content)) continue
                 val (ua, headers) = deriveHeadersForStreamUrl(stream.content)
+                val rawExt = extensionForFormat(stream.format, defaultExt = "m4a")
+                val ext = if (rawExt == "mp4") "m4a" else rawExt
                 out.add(
                     ResolvedStream(
                         url = stream.content,
@@ -502,7 +504,7 @@ class NewPipeStreamResolver(
                         isLocal = false,
                         source = SOURCE_AUDIO,
                         requestHeaders = headers,
-                        extension = extensionForFormat(stream.format, defaultExt = "m4a"),
+                        extension = ext,
                     ),
                 )
             }

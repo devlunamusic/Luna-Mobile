@@ -1620,11 +1620,6 @@ class LunaViewModel(
     fun updateStorageSettings(settings: com.example.data.local.StorageSettings) {
         viewModelScope.launch {
             repository.saveStorageSettings(settings)
-            if (settings.smartTrimmerEnabled) {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    repository.offlineMediaStore?.pruneCanvasCache(settings.maxCanvasCacheMb)
-                }
-            }
         }
     }
 
@@ -1634,11 +1629,19 @@ class LunaViewModel(
             evictTrackLyricsCache(id)
             downloadManager.removeDownload(id)
         }
-        // Also wipe any orphaned files inside filesDir/downloads
+        downloadProgress.value.keys.toList().forEach { id ->
+            downloadManager.cancelPendingDownload(id)
+        }
+        // Also wipe any orphaned files inside filesDir/downloads and legacy canvas_cache
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
-                repository.offlineMediaStore?.downloadsDir?.listFiles()?.forEach { file ->
+                val dlDir = repository.offlineMediaStore?.downloadsDir
+                dlDir?.listFiles()?.forEach { file ->
                     if (file.isFile) runCatching { file.delete() }
+                }
+                dlDir?.parentFile?.let { filesRoot ->
+                    val legacyCanvas = java.io.File(filesRoot, "canvas_cache")
+                    if (legacyCanvas.exists()) runCatching { legacyCanvas.deleteRecursively() }
                 }
             }
         }
@@ -1648,6 +1651,10 @@ class LunaViewModel(
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             repository.clearAudioTracksOnly()
         }
+    }
+
+    fun cancelPendingDownload(trackId: String) {
+        downloadManager.cancelPendingDownload(trackId)
     }
 
     fun removeDownload(track: Track) {

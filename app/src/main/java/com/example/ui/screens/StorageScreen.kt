@@ -99,11 +99,10 @@ private data class StorageUsageStats(
     val downloadedBytes: Long = 0L,
     val songCacheBytes: Long = 0L,
     val imageCacheBytes: Long = 0L,
-    val canvasCacheBytes: Long = 0L,
     val freeInternalBytes: Long = 0L,
 ) {
     val totalBytes: Long
-        get() = songCacheBytes + imageCacheBytes + canvasCacheBytes
+        get() = songCacheBytes + imageCacheBytes
 }
 
 private val StorageClearBg = Color(0xFF362425)
@@ -112,11 +111,9 @@ private val StorageClearContent = Color(0xFFFF8F8A)
 private val StorageSegmentDownloads = Color(0xFFFFFFFF)
 private val StorageSegmentSongCache = Color(0xFF9EA2AC)
 private val StorageSegmentImageCache = Color(0xFFE6E8EC)
-private val StorageSegmentCanvasCache = Color(0xFF727680)
 
 private val SONG_CACHE_LIMIT_OPTIONS_MB = listOf(256, 512, 1024, 2048, 4096)
 private val IMAGE_CACHE_LIMIT_OPTIONS_MB = listOf(128, 256, 512, 1024, 2048)
-private val CANVAS_CACHE_LIMIT_OPTIONS_MB = listOf(128, 256, 512, 1024)
 private val SONG_CACHE_QUALITY_OPTIONS = listOf("Same as streaming", "High", "Medium", "Low")
 
 @OptIn(ExperimentalCoilApi::class)
@@ -144,13 +141,10 @@ fun StorageScreen(
     var showSongLimitPicker by remember { mutableStateOf(false) }
     var showSongQualityPicker by remember { mutableStateOf(false) }
     var showImageLimitPicker by remember { mutableStateOf(false) }
-    var showCanvasLimitPicker by remember { mutableStateOf(false) }
 
     val downloadsDir = remember(context) { File(context.filesDir, "downloads") }
     val songCacheDir = remember(context) { File(context.cacheDir, "song_cache") }
     val imageCacheDir = remember(context) { File(context.cacheDir, "image_cache") }
-    val canvasCacheDir = remember(context) { File(context.cacheDir, "canvas_cache") }
-    val offlineCanvasDir = remember(context) { File(context.filesDir, "canvas_cache") }
 
     LaunchedEffect(downloads.size, refreshTick) {
         stats = withContext(Dispatchers.IO) {
@@ -158,13 +152,11 @@ fun StorageScreen(
             val dlDirTotalBytes = offlineAudioBytes + offlineArtworkBytes + offlineOtherBytes
             val songCacheDirBytes = directorySizeBytes(songCacheDir)
             val coilImageCacheBytes = directorySizeBytes(imageCacheDir)
-            val canvasDirBytes = directorySizeBytes(canvasCacheDir) + directorySizeBytes(offlineCanvasDir)
             val freeBytes = runCatching { StatFs(context.filesDir.path).availableBytes }.getOrDefault(0L)
             StorageUsageStats(
                 downloadedBytes = dlDirTotalBytes,
                 songCacheBytes = offlineAudioBytes + songCacheDirBytes,
                 imageCacheBytes = coilImageCacheBytes + offlineArtworkBytes,
-                canvasCacheBytes = canvasDirBytes,
                 freeInternalBytes = freeBytes,
             )
         }
@@ -172,11 +164,9 @@ fun StorageScreen(
 
     val songCacheLimitBytes = storageSettings.maxSongCacheMb * 1024L * 1024L
     val imageCacheLimitBytes = storageSettings.maxImageCacheMb * 1024L * 1024L
-    val canvasCacheLimitBytes = storageSettings.maxCanvasCacheMb * 1024L * 1024L
 
     val songPercent = computeUsagePercent(stats.songCacheBytes, songCacheLimitBytes)
     val imagePercent = computeUsagePercent(stats.imageCacheBytes, imageCacheLimitBytes)
-    val canvasPercent = computeUsagePercent(stats.canvasCacheBytes, canvasCacheLimitBytes)
 
     Box(
         modifier = modifier
@@ -382,49 +372,6 @@ fun StorageScreen(
                     modifier = Modifier.padding(horizontal = 16.dp),
                     testTag = "storage_clear_image_cache_button",
                 )
-            }
-
-            // Canvas Cache section (animated artwork cache ready for future Canvas feature)
-            item(key = "storage_canvas_cache_section") {
-                Spacer(Modifier.height(22.dp))
-                StorageSectionLabel(text = stringResource(R.string.storage_canvas_cache))
-                Spacer(Modifier.height(10.dp))
-                StorageIconValueCard(
-                    icon = Icons.Rounded.Loop,
-                    title = stringResource(R.string.storage_max_canvas_cache_size),
-                    subtitle = "${formatBytes(stats.canvasCacheBytes)} / ${formatMbLabel(storageSettings.maxCanvasCacheMb)}",
-                    pillText = formatMbLabel(storageSettings.maxCanvasCacheMb),
-                    showChevron = true,
-                    onClick = { showCanvasLimitPicker = true },
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                    testTag = "storage_canvas_cache_limit_card",
-                )
-                Spacer(Modifier.height(10.dp))
-                StorageUsageBarCard(
-                    percent = canvasPercent,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-                Spacer(Modifier.height(12.dp))
-                StorageClearButton(
-                    label = stringResource(R.string.storage_clear_canvas_cache),
-                    onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                clearDirectoryContents(canvasCacheDir)
-                                clearDirectoryContents(offlineCanvasDir)
-                            }
-                            refreshTick++
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.storage_cleared_canvas_cache_toast),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                    },
-                    enabled = stats.canvasCacheBytes > 0L,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                    testTag = "storage_clear_canvas_cache_button",
-                )
                 Spacer(Modifier.height(16.dp))
             }
         }
@@ -561,19 +508,6 @@ fun StorageScreen(
             onDismiss = { showImageLimitPicker = false },
         )
     }
-
-    if (showCanvasLimitPicker) {
-        StorageOptionPickerDialog(
-            title = stringResource(R.string.storage_max_canvas_cache_size),
-            options = CANVAS_CACHE_LIMIT_OPTIONS_MB.map { it to formatMbLabel(it) },
-            selectedValue = storageSettings.maxCanvasCacheMb,
-            onSelect = { mb ->
-                onUpdateSettings(storageSettings.copy(maxCanvasCacheMb = mb))
-                showCanvasLimitPicker = false
-            },
-            onDismiss = { showCanvasLimitPicker = false },
-        )
-    }
 }
 
 @Composable
@@ -584,7 +518,6 @@ private fun StorageSummaryCard(
     val total = stats.totalBytes.coerceAtLeast(1L).toFloat()
     val songFrac = if (stats.totalBytes > 0L) (stats.songCacheBytes / total).coerceIn(0f, 1f) else 0f
     val imageFrac = if (stats.totalBytes > 0L) (stats.imageCacheBytes / total).coerceIn(0f, 1f) else 0f
-    val canvasFrac = if (stats.totalBytes > 0L) (stats.canvasCacheBytes / total).coerceIn(0f, 1f) else 0f
 
     Column(
         modifier = modifier
@@ -638,19 +571,11 @@ private fun StorageSummaryCard(
                         .background(StorageSegmentImageCache),
                 )
             }
-            if (canvasFrac > 0.005f) {
-                Box(
-                    modifier = Modifier
-                        .weight(canvasFrac)
-                        .fillMaxHeight()
-                        .background(StorageSegmentCanvasCache),
-                )
-            }
         }
 
         Spacer(Modifier.height(14.dp))
 
-        // 2x2 Legend
+        // Legend
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -676,11 +601,7 @@ private fun StorageSummaryCard(
                     text = "${stringResource(R.string.storage_image_cache)}: ${formatBytes(stats.imageCacheBytes)}",
                     modifier = Modifier.weight(1f),
                 )
-                StorageLegendDot(
-                    color = StorageSegmentCanvasCache,
-                    text = "${stringResource(R.string.storage_canvas_cache)}: ${formatBytes(stats.canvasCacheBytes)}",
-                    modifier = Modifier.weight(1f),
-                )
+                Spacer(Modifier.weight(1f))
             }
         }
     }

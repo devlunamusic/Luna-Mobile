@@ -197,6 +197,7 @@ data class DownloadProgress(
     val progress: Float = 0f,
     val localPath: String? = null,
     val errorMessage: String? = null,
+    val track: Track? = null,
 )
 
 enum class RepeatMode {

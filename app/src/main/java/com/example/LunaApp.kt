@@ -113,9 +113,16 @@ class AppContainer(application: Application) {
 
     val canvasRepository: CanvasMetadataRepository = CanvasMetadataRepository(
         appleMusicClient = appleMusicCanvasClient,
+        httpClient = httpClient,
+        activeCacheDir = File(application.cacheDir, "active_song_canvas"),
     )
 
     init {
+        appScope.launch {
+            runCatching { File(application.filesDir, "canvas_cache").deleteRecursively() }
+            runCatching { File(application.cacheDir, "canvas_cache").deleteRecursively() }
+            runCatching { File(application.cacheDir, "active_song_canvas").deleteRecursively() }
+        }
         appScope.launch {
             userPreferences.customPipedInstance.collectLatest {
                 cachedCustomPiped = it
@@ -193,6 +200,5 @@ class AppContainer(application: Application) {
         baseHttpClient = httpClient,
         repository = repository,
         offlineMediaStore = offlineMediaStore,
-        canvasRepository = canvasRepository,
     )
 }

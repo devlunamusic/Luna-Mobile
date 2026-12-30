@@ -168,6 +168,8 @@
     <string name="playlist_unpinned_toast">Unpinned from speed dial</string>
     <string name="playlist_downloading_toast">Downloading songs offline…</string>
     <string name="library_pinned_badge">Pinned</string>
+    <string name="library_pending_downloads">Pending &amp; Downloading</string>
+    <string name="library_downloaded_tracks">Downloaded</string>
     <string name="storage_section_folder">Storage folder</string>
     <string name="storage_internal_storage">Internal storage</string>
     <string name="storage_free_format">%1$s free</string>
@@ -176,16 +178,13 @@
     <string name="storage_downloaded_songs">Downloaded songs</string>
     <string name="storage_song_cache">Song Cache</string>
     <string name="storage_image_cache">Image Cache</string>
-    <string name="storage_canvas_cache">Canvas Cache</string>
     <string name="storage_max_song_cache_size">Max song cache size</string>
     <string name="storage_max_image_cache_size">Max image cache size</string>
-    <string name="storage_max_canvas_cache_size">Max cache size</string>
     <string name="storage_song_cache_quality">Song cache quality</string>
     <string name="storage_percent_used">%1$d%% used</string>
     <string name="storage_clear_all_downloads">Clear all downloads (%1$s)</string>
     <string name="storage_clear_song_cache">Clear song cache</string>
     <string name="storage_clear_image_cache">Clear image cache</string>
-    <string name="storage_clear_canvas_cache">Clear canvas cache</string>
     <string name="storage_clear_downloads_title">Clear all downloads?</string>
     <string name="storage_clear_downloads_message">This deletes all downloaded songs, artwork, lyrics, and offline track data from your device.</string>
     <string name="storage_clear_song_cache_title">Clear song cache?</string>
@@ -194,8 +193,6 @@
     <string name="storage_cleared_downloads_toast">All downloads cleared</string>
     <string name="storage_cleared_song_cache_toast">Song cache cleared</string>
     <string name="storage_cleared_image_cache_toast">Image cache cleared</string>
-    <string name="storage_cleared_canvas_cache_toast">Canvas cache cleared</string>
-    <string name="storage_canvas_future_note">Animated artwork caching ready for upcoming Canvas support</string>
     <string name="lyrics_settings_title">Lyrics</string>
     <string name="lyrics_section_display">Display</string>
     <string name="lyrics_section_providers">Providers</string>

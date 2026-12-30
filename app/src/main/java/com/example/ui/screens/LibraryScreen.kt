@@ -26,13 +26,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,6 +57,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -63,6 +68,7 @@ import com.example.data.local.LocalPlaylistEntity
 import com.example.data.local.PlaylistTrackEntity
 import com.example.data.local.SubscribedArtistEntity
 import com.example.data.model.CardType
+import com.example.data.model.DownloadProgress
 import com.example.data.model.DownloadState
 import com.example.data.model.Track
 import com.example.ui.components.StarfieldOverlay
@@ -99,6 +105,9 @@ fun LibraryScreen(
     onOpenPlaylist: (LocalPlaylistEntity) -> Unit,
     onDeletePlaylist: (String) -> Unit,
     onOpenArtist: (String, CardType, String) -> Unit,
+    pendingDownloads: List<DownloadProgress> = emptyList(),
+    onRetryDownload: (Track) -> Unit = {},
+    onCancelPendingDownload: (String) -> Unit = {},
     pinnedPlaylistIds: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
 ) {
@@ -147,6 +156,11 @@ fun LibraryScreen(
             ) {
                 items(LibrarySection.entries, key = { it.name }) { sec ->
                     val selected = sec == selectedSection
+                    val label = if (sec == LibrarySection.DOWNLOADS && pendingDownloads.isNotEmpty()) {
+                        "${stringResource(sec.labelRes)} (${pendingDownloads.size})"
+                    } else {
+                        stringResource(sec.labelRes)
+                    }
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = if (selected) LunaIceCyan else LunaSurfaceElevated.copy(alpha = 0.85f),
@@ -157,10 +171,11 @@ fun LibraryScreen(
                                 if (selected) Color.Transparent else LunaOutline,
                                 RoundedCornerShape(20.dp),
                             )
-                            .clickable { selectedSection = sec },
+                            .clickable { selectedSection = sec }
+                            .testTag("library_tab_${sec.name.lowercase()}"),
                     ) {
                         Text(
-                            text = stringResource(sec.labelRes),
+                            text = label,
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             ),
@@ -196,21 +211,57 @@ fun LibraryScreen(
                     }
 
                     LibrarySection.DOWNLOADS -> {
-                        if (downloads.isEmpty()) {
+                        if (pendingDownloads.isEmpty() && downloads.isEmpty()) {
                             item { EmptyLibraryHint(Icons.Rounded.DownloadDone, "Offline downloaded tracks stay saved on your phone.") }
                         } else {
-                            val queue = downloads.map { it.toTrack() }
-                            items(downloads, key = { "dl_${it.id}" }) { entity ->
-                                val t = entity.toTrack()
-                                TrackListRow(
-                                    track = t,
-                                    isCurrent = t.id == currentTrackId,
-                                    downloadState = DownloadState.DOWNLOADED,
-                                    downloadProgress = 1f,
-                                    isRemoveAction = true,
-                                    onClick = { onTrackClick(t, queue) },
-                                    onDownloadClick = { onRemoveDownload(t) },
-                                )
+                            if (pendingDownloads.isNotEmpty()) {
+                                item(key = "pending_downloads_header") {
+                                    Text(
+                                        text = stringResource(R.string.library_pending_downloads),
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = LunaIceCyan,
+                                        modifier = Modifier
+                                            .padding(horizontal = 20.dp, vertical = 8.dp)
+                                            .testTag("library_pending_downloads_header"),
+                                    )
+                                }
+                                items(pendingDownloads, key = { "pending_${it.trackId}" }) { item ->
+                                    val pendingTrack = item.track
+                                    if (pendingTrack != null) {
+                                        PendingDownloadRow(
+                                            item = item,
+                                            track = pendingTrack,
+                                            onRetry = { onRetryDownload(pendingTrack) },
+                                            onCancel = { onCancelPendingDownload(pendingTrack.id) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (downloads.isNotEmpty()) {
+                                if (pendingDownloads.isNotEmpty()) {
+                                    item(key = "downloaded_tracks_header") {
+                                        Text(
+                                            text = "${stringResource(R.string.library_downloaded_tracks)} (${downloads.size})",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = LunaTextSecondary,
+                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                        )
+                                    }
+                                }
+                                val queue = downloads.map { it.toTrack() }
+                                items(downloads, key = { "dl_${it.id}" }) { entity ->
+                                    val t = entity.toTrack()
+                                    TrackListRow(
+                                        track = t,
+                                        isCurrent = t.id == currentTrackId,
+                                        downloadState = DownloadState.DOWNLOADED,
+                                        downloadProgress = 1f,
+                                        isRemoveAction = true,
+                                        onClick = { onTrackClick(t, queue) },
+                                        onDownloadClick = { onRemoveDownload(t) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -362,6 +413,116 @@ fun LibraryScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun PendingDownloadRow(
+    item: DownloadProgress,
+    track: Track,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val isFailed = item.state == DownloadState.FAILED
+    val pct = (item.progress * 100f).toInt().coerceIn(0, 99)
+    val statusText = when {
+        isFailed -> item.errorMessage?.ifBlank { null } ?: "Download failed"
+        item.progress <= 0.04f -> "${track.artist} • Pending…"
+        else -> "${track.artist} • Downloading $pct%"
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = isFailed, onClick = onRetry)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("pending_download_row_${track.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(54.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(LunaSurfaceElevated),
+            contentAlignment = Alignment.Center,
+        ) {
+            val artworkModel = rememberArtworkModel(mediaId = track.id, rawUrl = track.thumbnailUrl)
+            if (artworkModel.isNotBlank()) {
+                AsyncImage(
+                    model = artworkModel,
+                    contentDescription = track.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = LunaIceCyan,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = LunaTextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isFailed) Color(0xFFFF8F8A) else LunaIceCyan.copy(alpha = 0.9f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (isFailed) {
+            IconButton(
+                onClick = onRetry,
+                modifier = Modifier.testTag("retry_download_btn_${track.id}"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Retry download",
+                    tint = LunaIceCyan,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier.size(48.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (item.progress <= 0.04f) {
+                    CircularProgressIndicator(
+                        color = LunaIceCyan,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp),
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        progress = { item.progress.coerceIn(0.05f, 1f) },
+                        color = LunaIceCyan,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+        IconButton(
+            onClick = onCancel,
+            modifier = Modifier.testTag("cancel_pending_download_btn_${track.id}"),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Cancel download",
+                tint = LunaTextSecondary,
+                modifier = Modifier.size(19.dp),
+            )
+        }
     }
 }
 

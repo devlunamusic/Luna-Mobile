@@ -184,11 +184,7 @@ fun AnimatedArtworkCanvas(
                 if (fallbackToCanvasOnFail && latestCanvasEnabled) {
                     selectedSource = firstAvailableCanvas(latestCanvasResult) ?: ArtworkVisualSource.OFF
                 } else if (latestSelectedSource == ArtworkVisualSource.MUSIC_VIDEO) {
-                    selectedSource = if (latestCanvasEnabled) {
-                        firstAvailableCanvas(latestCanvasResult) ?: ArtworkVisualSource.OFF
-                    } else {
-                        ArtworkVisualSource.OFF
-                    }
+                    selectedSource = ArtworkVisualSource.OFF
                 }
             }
         }
@@ -462,12 +458,10 @@ fun AnimatedArtworkCanvas(
     }
 
     val isVisualShowing = activeStream != null && isVideoFrameReady
-    val currentDisplayMode = when {
-        selectedSource == ArtworkVisualSource.MUSIC_VIDEO && (isVisualShowing || isLoadingVideo || activeStream != null) ->
-            ArtworkDisplayMode.VIDEO
-        selectedSource == ArtworkVisualSource.APPLE_MUSIC && isVisualShowing ->
-            ArtworkDisplayMode.CANVAS
-        else -> ArtworkDisplayMode.SONG
+    val currentDisplayMode = when (selectedSource) {
+        ArtworkVisualSource.MUSIC_VIDEO -> ArtworkDisplayMode.VIDEO
+        ArtworkVisualSource.APPLE_MUSIC -> ArtworkDisplayMode.CANVAS
+        ArtworkVisualSource.OFF -> ArtworkDisplayMode.SONG
     }
 
     LaunchedEffect(currentDisplayMode) {
@@ -504,9 +498,13 @@ fun AnimatedArtworkCanvas(
     val glowAmbient = if (ambientGlow) palette.top else Color.Black
 
     fun buildCycleOrder(): List<ArtworkVisualSource> = buildList {
-        if (canvasResult?.appleMusic != null && !appleMusicFailed) add(ArtworkVisualSource.APPLE_MUSIC)
-        if (latestVideoEnabled && !latestVideoLoadFailed) add(ArtworkVisualSource.MUSIC_VIDEO)
+        if (canvasResult?.appleMusic != null && !appleMusicFailed) {
+            add(ArtworkVisualSource.APPLE_MUSIC)
+        }
         add(ArtworkVisualSource.OFF)
+        if (latestVideoEnabled && !latestVideoLoadFailed) {
+            add(ArtworkVisualSource.MUSIC_VIDEO)
+        }
     }
 
     fun handleIndicatorSwitch() {
@@ -514,7 +512,11 @@ fun AnimatedArtworkCanvas(
         if (cycle.size <= 1) return
 
         val currentIdx = cycle.indexOf(selectedSource)
-        val nextSource = cycle[(currentIdx + 1) % cycle.size]
+        val nextSource = if (currentIdx >= 0) {
+            cycle[(currentIdx + 1) % cycle.size]
+        } else {
+            cycle.first()
+        }
 
         userManuallyTurnedOff = (nextSource == ArtworkVisualSource.OFF)
         selectedSource = nextSource
