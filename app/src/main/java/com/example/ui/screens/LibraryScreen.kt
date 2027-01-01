@@ -354,7 +354,7 @@ fun LibraryScreen(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         val artistArt = rememberArtworkModel(
-                                            mediaId = artist.id,
+                                            mediaId = null,
                                             rawUrl = artist.thumbnailUrl,
                                             allowOfflineLookup = false,
                                             highRes = false,

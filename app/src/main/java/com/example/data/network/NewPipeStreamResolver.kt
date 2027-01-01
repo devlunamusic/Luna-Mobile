@@ -260,6 +260,20 @@ class NewPipeStreamResolver(
                 return if (height <= maxHeight) height + 100_000 else maxHeight - (height - maxHeight)
             }
 
+            fun videoCodecPriority(stream: org.schabi.newpipe.extractor.stream.VideoStream): Int {
+                val codec = runCatching { stream.codec }.getOrNull().orEmpty().lowercase(Locale.ROOT)
+                val mime = stream.format?.mimeType.orEmpty().lowercase(Locale.ROOT)
+                val combined = "$codec $mime"
+                return when {
+                    combined.contains("av01") || combined.contains("av1") -> -10
+                    combined.contains("avc") || combined.contains("h264") -> 30
+                    stream.format == MediaFormat.MPEG_4 -> 20
+                    combined.contains("vp9") || combined.contains("vp09") -> 15
+                    combined.contains("vp8") -> 5
+                    else -> 0
+                }
+            }
+
             // 1. Progressive video-only MP4/WebM streams matching requested maxHeight first
             val videoOnlyCandidates = extractor.videoOnlyStreams
                 .asSequence()
@@ -268,7 +282,7 @@ class NewPipeStreamResolver(
                     compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
                         scoreHeight(it.height)
                     }.thenByDescending {
-                        it.format == MediaFormat.MPEG_4
+                        videoCodecPriority(it)
                     }.thenByDescending {
                         clientPriority(it.content)
                     }.thenByDescending { it.bitrate },
@@ -302,7 +316,7 @@ class NewPipeStreamResolver(
                     compareByDescending<org.schabi.newpipe.extractor.stream.VideoStream> {
                         scoreHeight(it.height)
                     }.thenByDescending {
-                        it.format == MediaFormat.MPEG_4
+                        videoCodecPriority(it)
                     }.thenByDescending {
                         clientPriority(it.content)
                     }.thenByDescending { it.bitrate },

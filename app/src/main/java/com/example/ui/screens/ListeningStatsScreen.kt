@@ -75,7 +75,9 @@ import com.example.R
 import com.example.data.local.ClearedListeningTimeEntity
 import com.example.data.local.HistoryEntryEntity
 import com.example.data.model.Track
+import com.example.data.network.InnerTubeClient
 import com.example.ui.components.StarfieldOverlay
+import com.example.ui.components.rememberArtworkModel
 import com.example.ui.theme.DotoFontFamily
 import com.example.ui.theme.PlusJakartaSansFontFamily
 import java.util.Calendar
@@ -132,6 +134,8 @@ private val DonutSliceColors = listOf(
 fun ListeningStatsScreen(
     history: List<HistoryEntryEntity>,
     clearedListeningTime: List<ClearedListeningTimeEntity> = emptyList(),
+    artistImages: Map<String, String> = emptyMap(),
+    onResolveArtists: (List<String>) -> Unit = {},
     bottomContentPadding: Dp,
     hasMiniPlayer: Boolean,
     onClose: () -> Unit,
@@ -150,8 +154,15 @@ fun ListeningStatsScreen(
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 90 }
     }
 
-    val stats = remember(history, clearedListeningTime, selectedRange) {
-        computeStats(history, clearedListeningTime, selectedRange)
+    val stats = remember(history, clearedListeningTime, artistImages, selectedRange) {
+        computeStats(history, clearedListeningTime, artistImages, selectedRange)
+    }
+
+    androidx.compose.runtime.LaunchedEffect(stats.topArtists) {
+        val names = stats.topArtists.take(10).map { it.name }.filter { it.isNotBlank() }
+        if (names.isNotEmpty()) {
+            onResolveArtists(names)
+        }
     }
 
     val bgColor = MaterialTheme.colorScheme.background
@@ -464,9 +475,15 @@ fun ListeningStatsScreen(
                                     .background(Color(0xFF1F2735)),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (favArtist.thumbnailUrl.isNotBlank()) {
+                                val favArtistModel = rememberArtworkModel(
+                                    mediaId = null,
+                                    rawUrl = favArtist.thumbnailUrl,
+                                    allowOfflineLookup = false,
+                                    highRes = true,
+                                )
+                                if (favArtistModel.isNotBlank()) {
                                     AsyncImage(
-                                        model = favArtist.thumbnailUrl,
+                                        model = favArtistModel,
                                         contentDescription = favArtist.name,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize(),
@@ -1220,6 +1237,7 @@ private fun ListeningByHourCard(
 private fun computeStats(
     history: List<HistoryEntryEntity>,
     clearedListeningTime: List<ClearedListeningTimeEntity>,
+    artistImages: Map<String, String>,
     range: StatsRange,
 ): ComputedStats {
     val now = System.currentTimeMillis()
@@ -1254,8 +1272,10 @@ private fun computeStats(
         playsByDay[dayIdx] += plays
         playsByHour[hourIdx] += plays
 
-        val primaryArtist = entry.artist.split(",", "&", "feat.", "ft.")
-            .firstOrNull()?.trim().orEmpty()
+        val primaryArtist = InnerTubeClient.parseArtistNamesFallback(entry.artist)
+            .firstOrNull()
+            ?.trim()
+            .orEmpty()
             .ifBlank { entry.artist.ifBlank { "Unknown Artist" } }
         artistGroups.getOrPut(primaryArtist) { mutableListOf() }.add(entry)
     }
@@ -1263,10 +1283,14 @@ private fun computeStats(
     val artistStats = artistGroups.map { (name, items) ->
         val artistPlays = items.sumOf { it.playCount.coerceAtLeast(1) }
         val artistMs = items.sumOf { it.listenedDurationMs.coerceAtLeast(0L) }
-        val art = items.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl.orEmpty()
+        val lowerKey = name.trim().lowercase()
+        val normKey = InnerTubeClient.normalizeArtistMatchKey(name)
+        val artistProfileArt = artistImages[lowerKey]
+            ?: artistImages[normKey]
+            ?: ""
         ArtistStat(
             name = name,
-            thumbnailUrl = art,
+            thumbnailUrl = artistProfileArt,
             songCount = items.size,
             playCount = artistPlays,
             totalMs = artistMs,

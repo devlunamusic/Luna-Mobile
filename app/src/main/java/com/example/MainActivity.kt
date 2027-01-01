@@ -219,6 +219,7 @@ private fun LunaRootApp(
 
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val currentTrackArtists by viewModel.currentTrackArtists.collectAsStateWithLifecycle()
+    val resolvedArtistImages by viewModel.resolvedArtistImages.collectAsStateWithLifecycle()
     val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
     val selectedLyricsProvider by viewModel.selectedLyricsProvider.collectAsStateWithLifecycle()
     val detailSheetState by viewModel.detailSheetState.collectAsStateWithLifecycle()
@@ -637,6 +638,8 @@ private fun LunaRootApp(
             ListeningStatsScreen(
                 history = history,
                 clearedListeningTime = clearedListeningTime,
+                artistImages = resolvedArtistImages,
+                onResolveArtists = { names -> viewModel.resolveArtistNames(names) },
                 bottomContentPadding = navBarBottomInset + if (playbackState.currentTrack != null) 96.dp else 28.dp,
                 hasMiniPlayer = playbackState.currentTrack != null,
                 onClose = { isStatsOpen = false },

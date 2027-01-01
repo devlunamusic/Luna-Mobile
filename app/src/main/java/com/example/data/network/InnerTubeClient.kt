@@ -1476,8 +1476,8 @@ class InnerTubeClient(
                     .getOrNull()
                     ?.artists
                     .orEmpty()
-                val match = artistResults.firstOrNull { it.title.equals(cleanedFallback, ignoreCase = true) }
-                    ?: artistResults.firstOrNull()
+                val match = findBestMatchingArtistCard(artistResults, cleanedFallback, requireThumbnail = false)
+                    ?: artistResults.singleOrNull()
                 channelId = match?.artistId?.takeIf { it.startsWith("UC") && it.length >= 16 }
                     ?: match?.id?.takeIf { it.startsWith("UC") && it.length >= 16 }
                 fallbackSearchThumb = match?.thumbnailUrl?.takeIf { it.isNotBlank() }
@@ -1762,19 +1762,30 @@ class InnerTubeClient(
                     val body = JSONObject().put("context", webRemixContext()).put("browseId", realId)
                     val json = postInnerTube("browse", body)
                     val header = findHeaderRenderer(json)
-                    val headerName = extractHeaderTitle(header)
-                    if (headerName.isNotBlank()) resolvedName = headerName
-                    resolvedThumb = upgradeArtworkUrl(extractHeaderThumbnail(header), highRes = true)
+                    val headerName = extractHeaderTitle(header).removeSuffix(" - Topic").trim()
+                    val nameMatchesTarget = cleanedName.isBlank() ||
+                        headerName.isBlank() ||
+                        doesArtistNameMatch(headerName, cleanedName)
+                    if (nameMatchesTarget) {
+                        if (headerName.isNotBlank()) resolvedName = headerName
+                        val rawHeaderThumb = upgradeArtworkUrl(extractHeaderThumbnail(header), highRes = true)
+                        if (rawHeaderThumb.isNotBlank() && !isUltraWideBannerUrl(rawHeaderThumb)) {
+                            resolvedThumb = rawHeaderThumb
+                        }
+                    } else {
+                        // Channel ID belonged to an uploader/label/other creator, not the requested artist
+                        resolvedId = null
+                    }
                 }
             }
 
-            if (resolvedThumb.isBlank() && cleanedName.isNotBlank()) {
-                val artistCards = search(cleanedName, SearchFilter.ARTISTS)
+            val searchName = resolvedName.ifBlank { cleanedName }
+            if (resolvedThumb.isBlank() && searchName.isNotBlank()) {
+                val artistCards = search(searchName, SearchFilter.ARTISTS)
                     .getOrNull()
                     ?.artists
                     .orEmpty()
-                val match = artistCards.firstOrNull { it.title.equals(cleanedName, ignoreCase = true) && it.thumbnailUrl.isNotBlank() }
-                    ?: artistCards.firstOrNull { it.thumbnailUrl.isNotBlank() }
+                val match = findBestMatchingArtistCard(artistCards, searchName, requireThumbnail = true)
                 if (match != null) {
                     if (resolvedId.isNullOrBlank()) {
                         resolvedId = match.artistId?.takeIf { it.isNotBlank() } ?: match.id.takeIf { it.startsWith("UC") }
@@ -1783,6 +1794,21 @@ class InnerTubeClient(
                         resolvedName = match.title
                     }
                     resolvedThumb = upgradeArtworkUrl(match.thumbnailUrl, highRes = true)
+                }
+            }
+
+            if (resolvedThumb.isBlank() && !resolvedId.isNullOrBlank()) {
+                val npSnap = newPipeResolver.fetchArtistChannel(resolvedId)
+                if (npSnap != null && npSnap.avatarUrl.isNotBlank()) {
+                    val snapMatches = searchName.isBlank() ||
+                        npSnap.name.isBlank() ||
+                        doesArtistNameMatch(npSnap.name, searchName)
+                    if (snapMatches) {
+                        if (resolvedName.isBlank() && npSnap.name.isNotBlank()) {
+                            resolvedName = npSnap.name
+                        }
+                        resolvedThumb = upgradeArtworkUrl(npSnap.avatarUrl, highRes = true)
+                    }
                 }
             }
 
@@ -1819,20 +1845,32 @@ class InnerTubeClient(
             }
 
             val cleanedFull = artistString.split("•").firstOrNull()?.trim().orEmpty()
-            val candidatePairs: List<Pair<String, String?>> = if (discovered.isNotEmpty()) {
-                discovered.distinctBy { (name, id) -> id ?: name.lowercase(Locale.ROOT) }.take(4)
+            val expectedNames = parseArtistNamesFallback(cleanedFull)
+            val usableDiscovered = discovered
+                .distinctBy { (name, id) -> id ?: name.lowercase(Locale.ROOT) }
+                .filter { (dName, _) ->
+                    val normD = normalizeArtistMatchKey(dName)
+                    normD != "various artists" && (
+                        expectedNames.isEmpty() ||
+                            expectedNames.any { expected -> doesArtistNameMatch(dName, expected) }
+                        )
+                }
+                .take(4)
+
+            val candidatePairs: List<Pair<String, String?>> = if (usableDiscovered.isNotEmpty()) {
+                usableDiscovered
             } else {
-                val splitNames = parseArtistNamesFallback(cleanedFull).take(4)
+                val splitNames = expectedNames.take(4)
                 if (splitNames.size <= 1) {
                     val singleName = splitNames.firstOrNull() ?: cleanedFull
                     if (singleName.isBlank()) emptyList() else listOf(singleName to artistId)
                 } else {
                     val primaryProfile = artistId?.let { fetchArtistProfile(it, cleanedFull).getOrNull() }
-                    if (primaryProfile != null && primaryProfile.name.equals(cleanedFull, ignoreCase = true)) {
+                    if (primaryProfile != null && doesArtistNameMatch(primaryProfile.name, cleanedFull)) {
                         return@runCatching listOf(primaryProfile)
                     }
                     splitNames.mapIndexed { idx, name ->
-                        val matchedId = if (idx == 0 && (primaryProfile == null || primaryProfile.name.equals(name, ignoreCase = true))) {
+                        val matchedId = if (idx == 0 && (primaryProfile == null || doesArtistNameMatch(primaryProfile.name, name))) {
                             artistId
                         } else {
                             null
@@ -2165,9 +2203,16 @@ class InnerTubeClient(
                             val url = f.optString("url")
                             if (url.isBlank()) continue
                             val h = f.optInt("height", 0)
-                            val mp4Bonus = if (mime.contains("mp4", ignoreCase = true)) 2_000 else 0
-                            val ext = if (mime.contains("webm", ignoreCase = true)) "webm" else "mp4"
-                            candidates.add(Triple(heightScore(h) + mp4Bonus + 1_000, url, ext))
+                            val lowerMime = mime.lowercase(Locale.ROOT)
+                            val codecBonus = when {
+                                lowerMime.contains("av01") || lowerMime.contains("av1") -> -4_000
+                                lowerMime.contains("avc") -> 3_000
+                                lowerMime.contains("mp4") -> 2_000
+                                lowerMime.contains("vp9") -> 1_500
+                                else -> 0
+                            }
+                            val ext = if (lowerMime.contains("webm")) "webm" else "mp4"
+                            candidates.add(Triple(heightScore(h) + codecBonus + 1_000, url, ext))
                         }
                     }
                     val muxed = streaming.optJSONArray("formats")
@@ -2179,9 +2224,15 @@ class InnerTubeClient(
                             val url = f.optString("url")
                             if (url.isBlank()) continue
                             val h = f.optInt("height", 0)
-                            val mp4Bonus = if (mime.contains("mp4", ignoreCase = true)) 2_000 else 0
-                            val ext = if (mime.contains("webm", ignoreCase = true)) "webm" else "mp4"
-                            candidates.add(Triple(heightScore(h) + mp4Bonus, url, ext))
+                            val lowerMime = mime.lowercase(Locale.ROOT)
+                            val codecBonus = when {
+                                lowerMime.contains("av01") || lowerMime.contains("av1") -> -4_000
+                                lowerMime.contains("avc") -> 3_000
+                                lowerMime.contains("mp4") -> 2_000
+                                else -> 0
+                            }
+                            val ext = if (lowerMime.contains("webm")) "webm" else "mp4"
+                            candidates.add(Triple(heightScore(h) + codecBonus, url, ext))
                         }
                     }
 
@@ -3199,6 +3250,65 @@ class InnerTubeClient(
             return isUserPlaylistId || looksLikeCommunitySub
         }
 
+        private val DIACRITICS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val NON_ALNUM_SPACE_REGEX = Regex("[^\\p{L}\\p{N} ]")
+        private val ARTIST_SUFFIX_REGEX = Regex("""(?:\s*-\s*topic|\s+vevo|\s+official)$""", RegexOption.IGNORE_CASE)
+
+        fun normalizeArtistMatchKey(raw: String): String {
+            if (raw.isBlank()) return ""
+            val cleaned = ARTIST_SUFFIX_REGEX.replace(raw.trim(), "").trim()
+            val decomposed = java.text.Normalizer.normalize(cleaned, java.text.Normalizer.Form.NFD)
+            val ascii = DIACRITICS_REGEX.replace(decomposed, "")
+            return NON_ALNUM_SPACE_REGEX.replace(ascii.lowercase(Locale.ROOT), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }
+
+        fun doesArtistNameMatch(candidateName: String, targetName: String): Boolean {
+            val c = normalizeArtistMatchKey(candidateName)
+            val t = normalizeArtistMatchKey(targetName)
+            if (c.isBlank() || t.isBlank()) return false
+            if (c == t) return true
+            val cCompact = c.replace(" ", "")
+            val tCompact = t.replace(" ", "")
+            if (cCompact == tCompact && cCompact.length >= 2) return true
+            if (t.length >= 4 && (c.startsWith("$t ") || c.endsWith(" $t"))) return true
+            if (c.length >= 4 && (t.startsWith("$c ") || t.endsWith(" $c"))) return true
+            val cTokens = c.split(" ").filter { it.length >= 2 }.toSet()
+            val tTokens = t.split(" ").filter { it.length >= 2 }.toSet()
+            if (cTokens.isEmpty() || tTokens.isEmpty()) return false
+            val overlap = cTokens.intersect(tTokens).size
+            return overlap > 0 && overlap * 2 >= maxOf(cTokens.size, tTokens.size)
+        }
+
+        fun findBestMatchingArtistCard(
+            cards: List<CardItem>,
+            targetName: String,
+            requireThumbnail: Boolean = true,
+        ): CardItem? {
+            val targetKey = normalizeArtistMatchKey(targetName)
+            if (targetKey.isBlank()) return null
+            val targetCompact = targetKey.replace(" ", "")
+            val pool = cards.filter { card ->
+                card.title.isNotBlank() && (!requireThumbnail || card.thumbnailUrl.isNotBlank())
+            }
+            if (pool.isEmpty()) return null
+
+            return pool.firstOrNull {
+                normalizeArtistMatchKey(it.title) == targetKey && !isUltraWideBannerUrl(it.thumbnailUrl)
+            } ?: pool.firstOrNull {
+                normalizeArtistMatchKey(it.title) == targetKey
+            } ?: pool.firstOrNull {
+                normalizeArtistMatchKey(it.title).replace(" ", "") == targetCompact && !isUltraWideBannerUrl(it.thumbnailUrl)
+            } ?: pool.firstOrNull {
+                normalizeArtistMatchKey(it.title).replace(" ", "") == targetCompact
+            } ?: pool.firstOrNull {
+                doesArtistNameMatch(it.title, targetName) && !isUltraWideBannerUrl(it.thumbnailUrl)
+            } ?: pool.firstOrNull {
+                doesArtistNameMatch(it.title, targetName)
+            }
+        }
+
         fun parseArtistNamesFallback(artistString: String): List<String> {
             val primarySegment = artistString.split("•").firstOrNull()?.trim().orEmpty()
             if (primarySegment.isBlank()) return emptyList()
@@ -3216,7 +3326,7 @@ class InnerTubeClient(
             val match = GOOGLE_WH_REGEX.find(url) ?: return false
             val w = match.groupValues[1].toFloatOrNull() ?: return false
             val h = match.groupValues[2].toFloatOrNull() ?: return false
-            return h > 0f && (w / h) >= 1.85f
+            return h > 0f && (w / h) >= 1.65f
         }
 
         fun upgradeArtworkUrl(url: String, highRes: Boolean = false): String {

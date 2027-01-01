@@ -330,6 +330,38 @@ class LunaViewModel(
     private val inFlightTrackArtistKeys = mutableSetOf<String>()
     private val suggestedArtistProfiles = MutableStateFlow<Map<String, ArtistProfileInfo>>(emptyMap())
 
+    val resolvedArtistImages: StateFlow<Map<String, String>> = combine(
+        suggestedArtistProfiles,
+        trackArtistProfilesCache,
+        subscribedArtists,
+    ) { suggested, trackProfiles, subscribed ->
+        val out = LinkedHashMap<String, String>()
+        fun putArtist(name: String, rawUrl: String) {
+            val cleaned = InnerTubeClient.upgradeArtworkUrl(rawUrl.trim())
+            if (cleaned.isBlank() || InnerTubeClient.isUltraWideBannerUrl(cleaned)) return
+            val lower = name.trim().lowercase()
+            val norm = InnerTubeClient.normalizeArtistMatchKey(name)
+            if (lower.isNotBlank()) out.putIfAbsent(lower, cleaned)
+            if (norm.isNotBlank()) out.putIfAbsent(norm, cleaned)
+        }
+        suggested.forEach { (key, info) ->
+            if (info.imageUrl.isNotBlank()) {
+                putArtist(info.name.ifBlank { key }, info.imageUrl)
+            }
+        }
+        trackProfiles.values.flatten().forEach { info ->
+            if (info.imageUrl.isNotBlank() && info.name.isNotBlank()) {
+                putArtist(info.name, info.imageUrl)
+            }
+        }
+        subscribed.forEach { sub ->
+            if (sub.thumbnailUrl.isNotBlank() && sub.name.isNotBlank()) {
+                putArtist(sub.name, sub.thumbnailUrl)
+            }
+        }
+        out
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     private val currentPlayingTrackFlow = playbackState
         .map { it.currentTrack }
         .distinctUntilChanged()
@@ -555,31 +587,31 @@ class LunaViewModel(
             return@combine SuggestionsUiState(hasHistory = false)
         }
 
-        // Build Unique Artists from the user's listening history
+        // Build Unique Artists from the user's listening history (only real artist portraits, never track covers)
         val artistAggregates = linkedMapOf<String, SuggestedArtist>()
         historyList.forEach { entry ->
             val names = InnerTubeClient.parseArtistNamesFallback(entry.artist)
                 .ifEmpty { listOf(entry.artist) }
-            val fallbackThumb = InnerTubeClient.upgradeArtworkUrl(entry.thumbnailUrl)
             names.forEachIndexed { idx, rawName ->
                 val cleanName = rawName.trim()
                 if (cleanName.isBlank() || cleanName.equals("Unknown artist", ignoreCase = true)) return@forEachIndexed
                 val key = cleanName.lowercase()
+                val normKey = InnerTubeClient.normalizeArtistMatchKey(cleanName)
                 val existing = artistAggregates[key]
-                val resolvedProfile = resolvedArtistsMap[key]
+                val resolvedProfile = resolvedArtistsMap[key] ?: resolvedArtistsMap[normKey]
                 val subMatch = subList.firstOrNull {
                     it.name.equals(cleanName, ignoreCase = true) ||
-                        (idx == 0 && !entry.artistId.isNullOrBlank() && it.id == entry.artistId)
+                        InnerTubeClient.doesArtistNameMatch(it.name, cleanName) ||
+                        (idx == 0 && names.size == 1 && !entry.artistId.isNullOrBlank() && it.id == entry.artistId)
                 }
                 val bestId = existing?.artistId
                     ?: resolvedProfile?.artistId
                     ?: subMatch?.id
-                    ?: if (idx == 0) entry.artistId else null
+                    ?: if (idx == 0 && names.size == 1) entry.artistId else null
                 val bestImage = listOfNotNull(
-                    resolvedProfile?.imageUrl?.takeIf { it.isNotBlank() },
+                    resolvedProfile?.imageUrl?.takeIf { it.isNotBlank() && !InnerTubeClient.isUltraWideBannerUrl(it) },
                     subMatch?.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { InnerTubeClient.upgradeArtworkUrl(it) },
                     existing?.imageUrl?.takeIf { it.isNotBlank() },
-                    fallbackThumb.takeIf { it.isNotBlank() },
                 ).firstOrNull().orEmpty()
                 val addPlays = entry.playCount.coerceAtLeast(1)
                 artistAggregates[key] = SuggestedArtist(
@@ -1101,10 +1133,12 @@ class LunaViewModel(
             fallbackTitle = artist.name,
         )
         artistPageJob = viewModelScope.launch {
-            val found = repository.search(artist.name, SearchFilter.ARTISTS)
+            val foundList = repository.search(artist.name, SearchFilter.ARTISTS)
                 .getOrNull()
                 ?.artists
-                ?.firstOrNull()
+                .orEmpty()
+            val found = InnerTubeClient.findBestMatchingArtistCard(foundList, artist.name, requireThumbnail = false)
+                ?: foundList.singleOrNull()
             if (found != null) {
                 openArtistPage(
                     found.id,
@@ -1162,51 +1196,80 @@ class LunaViewModel(
                         }
                     }
 
-                    // 2. Enrich unique artists with real artist photos & IDs
-                    val artistCandidates = historyList.flatMap { entry ->
+                    // 2. Enrich top & recent artists with validated real artist portraits
+                    val bestIdByNormName = HashMap<String, String>()
+                    val totalPlaysByNormName = LinkedHashMap<String, Int>()
+                    val displayNameByNormName = LinkedHashMap<String, String>()
+                    historyList.forEach { entry ->
                         val names = InnerTubeClient.parseArtistNamesFallback(entry.artist)
                             .ifEmpty { listOf(entry.artist) }
-                        names.mapIndexed { idx, n -> n.trim() to (if (idx == 0) entry.artistId else null) }
-                    }
-                        .filter { (name, _) -> name.isNotBlank() && !name.equals("Unknown artist", ignoreCase = true) }
-                        .distinctBy { (name, _) -> name.lowercase() }
-                        .take(10)
-
-                    artistCandidates.forEach { (artistName, maybeId) ->
-                        val key = artistName.lowercase()
-                        if (suggestedArtistProfiles.value.containsKey(key) ||
-                            !inFlightSuggestedArtistNames.add(key)
-                        ) {
-                            return@forEach
-                        }
-                        launch {
-                            try {
-                                val resolved = if (!maybeId.isNullOrBlank()) {
-                                    repository.fetchArtistProfile(maybeId, artistName).getOrNull()
-                                        ?.takeIf { it.imageUrl.isNotBlank() }
-                                } else {
-                                    null
-                                } ?: repository.search(artistName, SearchFilter.ARTISTS)
-                                    .getOrNull()
-                                    ?.artists
-                                    ?.firstOrNull()
-                                    ?.let { card ->
-                                        ArtistProfileInfo(
-                                            name = card.title.ifBlank { artistName },
-                                            artistId = card.artistId ?: card.id,
-                                            imageUrl = InnerTubeClient.upgradeArtworkUrl(card.thumbnailUrl),
-                                        )
-                                    }
-                                if (resolved != null && resolved.imageUrl.isNotBlank()) {
-                                    suggestedArtistProfiles.value =
-                                        suggestedArtistProfiles.value + (key to resolved)
-                                }
-                            } finally {
-                                inFlightSuggestedArtistNames.remove(key)
+                        val plays = entry.playCount.coerceAtLeast(1)
+                        names.forEachIndexed { idx, rawName ->
+                            val clean = rawName.trim()
+                            if (clean.isBlank() || clean.equals("Unknown artist", ignoreCase = true)) return@forEachIndexed
+                            val normKey = InnerTubeClient.normalizeArtistMatchKey(clean).ifBlank { clean.lowercase() }
+                            displayNameByNormName.putIfAbsent(normKey, clean)
+                            totalPlaysByNormName[normKey] = (totalPlaysByNormName[normKey] ?: 0) + plays
+                            val candidateId = if (idx == 0 && names.size == 1) entry.artistId?.takeIf { it.startsWith("UC") } else null
+                            if (!candidateId.isNullOrBlank() && !bestIdByNormName.containsKey(normKey)) {
+                                bestIdByNormName[normKey] = candidateId
                             }
                         }
                     }
+
+                    val artistCandidates = totalPlaysByNormName.entries
+                        .sortedByDescending { it.value }
+                        .take(24)
+                        .map { (normKey, _) ->
+                            val name = displayNameByNormName[normKey].orEmpty()
+                            name to bestIdByNormName[normKey]
+                        }
+
+                    resolveArtistCandidates(artistCandidates)
                 }
+        }
+    }
+
+    fun resolveArtistNames(artistNames: List<String>) {
+        if (isOffline.value || artistNames.isEmpty()) return
+        val candidates = artistNames
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.equals("Unknown artist", ignoreCase = true) }
+            .distinctBy { InnerTubeClient.normalizeArtistMatchKey(it).ifBlank { it.lowercase() } }
+            .map { it to null as String? }
+        resolveArtistCandidates(candidates)
+    }
+
+    private fun resolveArtistCandidates(candidates: List<Pair<String, String?>>) {
+        candidates.forEach { (artistName, maybeId) ->
+            val key = artistName.lowercase()
+            val normKey = InnerTubeClient.normalizeArtistMatchKey(artistName).ifBlank { key }
+            val currentMap = suggestedArtistProfiles.value
+            if (currentMap.containsKey(key) ||
+                currentMap.containsKey(normKey) ||
+                !inFlightSuggestedArtistNames.add(normKey)
+            ) {
+                return@forEach
+            }
+            viewModelScope.launch {
+                try {
+                    val resolved = repository.fetchArtistProfile(maybeId, artistName)
+                        .getOrNull()
+                        ?.takeIf {
+                            it.imageUrl.isNotBlank() &&
+                                !InnerTubeClient.isUltraWideBannerUrl(it.imageUrl) &&
+                                (it.name.isBlank() || InnerTubeClient.doesArtistNameMatch(it.name, artistName))
+                        }
+                    if (resolved != null) {
+                        val updated = LinkedHashMap(suggestedArtistProfiles.value)
+                        updated[key] = resolved
+                        updated[normKey] = resolved
+                        suggestedArtistProfiles.value = updated
+                    }
+                } finally {
+                    inFlightSuggestedArtistNames.remove(normKey)
+                }
+            }
         }
     }
 

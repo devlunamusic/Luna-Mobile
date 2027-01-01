@@ -423,7 +423,7 @@ private fun HistorySuggestionsFeed(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 val artistArt = rememberArtworkModel(
-                                    mediaId = artist.artistId,
+                                    mediaId = null,
                                     rawUrl = artist.imageUrl,
                                     allowOfflineLookup = false,
                                     highRes = false,

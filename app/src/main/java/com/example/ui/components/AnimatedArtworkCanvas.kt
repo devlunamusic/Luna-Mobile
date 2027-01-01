@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
+import android.os.SystemClock
 import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -23,6 +24,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,6 +72,7 @@ import com.example.data.model.TrackCanvasResult
 import com.example.ui.theme.LunaIceCyan
 import com.example.ui.theme.LunaSurfaceElevated
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -309,10 +312,10 @@ fun AnimatedArtworkCanvas(
         val combinedDataSourceFactory = DefaultDataSource.Factory(context, dynamicHttpFactory)
         val fastLoadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 6_000,
-                /* maxBufferMs = */ 20_000,
-                /* bufferForPlaybackMs = */ 250,
-                /* bufferForPlaybackAfterRebufferMs = */ 600,
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 45_000,
+                /* bufferForPlaybackMs = */ 800,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
             )
             .build()
         ExoPlayer.Builder(context)
@@ -330,29 +333,33 @@ fun AnimatedArtworkCanvas(
     var videoWidth by remember { mutableIntStateOf(0) }
     var videoHeight by remember { mutableIntStateOf(0) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var hasInitialSynced by remember(lookupKey, activeStream?.url) { mutableStateOf(false) }
+    var lastSyncWallMs by remember(lookupKey, activeStream?.url) { mutableLongStateOf(0L) }
 
     DisposableEffect(exoPlayer, lifecycleOwner) {
-        fun syncVideoToSongPositionIfNeeded() {
-            if (latestSelectedSource != ArtworkVisualSource.MUSIC_VIDEO) return
+        fun syncVideoOnInitialReady() {
+            if (hasInitialSynced || latestSelectedSource != ArtworkVisualSource.MUSIC_VIDEO) return
             val targetMs = latestPlaybackPositionMs
             if (targetMs < 0L) return
             val dur = exoPlayer.duration
             val clampedTarget = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs
-            if (abs(exoPlayer.currentPosition - clampedTarget) > 450L) {
+            if (abs(exoPlayer.currentPosition - clampedTarget) > 750L) {
                 exoPlayer.seekTo(clampedTarget)
             }
+            hasInitialSynced = true
+            lastSyncWallMs = SystemClock.elapsedRealtime()
         }
 
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    syncVideoToSongPositionIfNeeded()
+                    syncVideoOnInitialReady()
                 }
             }
 
             override fun onRenderedFirstFrame() {
                 if (latestSelectedSource == ArtworkVisualSource.MUSIC_VIDEO) {
-                    syncVideoToSongPositionIfNeeded()
+                    syncVideoOnInitialReady()
                 }
                 isVideoFrameReady = true
             }
@@ -420,7 +427,7 @@ fun AnimatedArtworkCanvas(
                 }
             }
             .build()
-        exoPlayer.setSeekParameters(if (spec.isMusicVideo) SeekParameters.EXACT else SeekParameters.DEFAULT)
+        exoPlayer.setSeekParameters(if (spec.isMusicVideo) SeekParameters.CLOSEST_SYNC else SeekParameters.DEFAULT)
         requestConfigRef.set(spec.userAgent to spec.headers)
         exoPlayer.repeatMode = if (spec.isMusicVideo) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
         val itemBuilder = MediaItem.Builder().setUri(spec.url)
@@ -432,6 +439,7 @@ fun AnimatedArtworkCanvas(
         if (spec.isMusicVideo && initialTarget > 300L) {
             exoPlayer.seekTo(initialTarget)
         }
+        lastSyncWallMs = SystemClock.elapsedRealtime()
         exoPlayer.prepare()
         exoPlayer.playWhenReady = isPlaying && isAppForeground
     }
@@ -441,19 +449,48 @@ fun AnimatedArtworkCanvas(
         exoPlayer.playWhenReady = activeStream != null && isPlaying && isAppForeground
     }
 
-    // Keep music video tightly synced with active audio playback position
-    LaunchedEffect(selectedSource, playbackPositionMs, isVideoFrameReady) {
-        if (selectedSource == ArtworkVisualSource.MUSIC_VIDEO &&
-            activeStream?.isMusicVideo == true &&
-            playbackPositionMs >= 0L &&
-            exoPlayer.playbackState == Player.STATE_READY
+    // Keep music video synced without thrashing seeks: jump on user scrubs, ignore normal minor jitter
+    LaunchedEffect(selectedSource, activeStream?.url, isVideoFrameReady, isPlaying, isAppForeground) {
+        if (selectedSource != ArtworkVisualSource.MUSIC_VIDEO ||
+            activeStream?.isMusicVideo != true ||
+            !isVideoFrameReady ||
+            !isPlaying ||
+            !isAppForeground
         ) {
-            val dur = exoPlayer.duration
-            val clamped = if (dur > 0L) playbackPositionMs.coerceIn(0L, dur) else playbackPositionMs
-            val drift = abs(exoPlayer.currentPosition - clamped)
-            if (drift > 450L) {
-                exoPlayer.seekTo(clamped)
+            return@LaunchedEffect
+        }
+        var prevSampleAudioMs = latestPlaybackPositionMs
+        var prevSampleWallMs = SystemClock.elapsedRealtime()
+        while (isActive) {
+            delay(350L)
+            if (exoPlayer.playbackState != Player.STATE_READY || !exoPlayer.isPlaying) {
+                prevSampleAudioMs = latestPlaybackPositionMs
+                prevSampleWallMs = SystemClock.elapsedRealtime()
+                continue
             }
+            val nowWall = SystemClock.elapsedRealtime()
+            val audioPos = latestPlaybackPositionMs
+            if (audioPos < 0L) continue
+            val elapsedWall = (nowWall - prevSampleWallMs).coerceAtLeast(0L)
+            val deltaAudio = audioPos - prevSampleAudioMs
+            val isExplicitSeek = deltaAudio < -750L || deltaAudio > (elapsedWall + 1_600L)
+
+            val dur = exoPlayer.duration
+            val clampedTarget = if (dur > 0L) audioPos.coerceIn(0L, dur) else audioPos
+            val videoPos = exoPlayer.currentPosition
+            val drift = abs(videoPos - clampedTarget)
+            val sinceLastSync = nowWall - lastSyncWallMs
+
+            if (isExplicitSeek && drift > 500L && sinceLastSync >= 500L) {
+                exoPlayer.seekTo(clampedTarget)
+                lastSyncWallMs = nowWall
+            } else if (!isExplicitSeek && drift > 2_800L && sinceLastSync >= 6_000L && !exoPlayer.isLoading) {
+                exoPlayer.seekTo(clampedTarget)
+                lastSyncWallMs = nowWall
+            }
+
+            prevSampleAudioMs = audioPos
+            prevSampleWallMs = nowWall
         }
     }
 
@@ -664,12 +701,18 @@ private val APPLE_MUSIC_HEADERS = mapOf(
 )
 
 private fun applyCenterCropMatrix(textureView: TextureView, videoWidth: Int, videoHeight: Int) {
-    val viewW = textureView.width.toFloat()
-    val viewH = textureView.height.toFloat()
-    if (viewW <= 0f || viewH <= 0f || videoWidth <= 0 || videoHeight <= 0) return
+    val viewW = textureView.width
+    val viewH = textureView.height
+    if (viewW <= 0 || viewH <= 0 || videoWidth <= 0 || videoHeight <= 0) return
 
+    val dimKey = "${viewW}x${viewH}_${videoWidth}x${videoHeight}"
+    if (textureView.tag == dimKey) return
+    textureView.tag = dimKey
+
+    val wf = viewW.toFloat()
+    val hf = viewH.toFloat()
     val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
-    val viewAspect = viewW / viewH
+    val viewAspect = wf / hf
     val scaleX: Float
     val scaleY: Float
     if (videoAspect > viewAspect) {
@@ -680,6 +723,6 @@ private fun applyCenterCropMatrix(textureView: TextureView, videoWidth: Int, vid
         scaleY = viewAspect / videoAspect
     }
     val matrix = Matrix()
-    matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+    matrix.setScale(scaleX, scaleY, wf / 2f, hf / 2f)
     textureView.setTransform(matrix)
 }

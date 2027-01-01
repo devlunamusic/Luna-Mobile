@@ -358,7 +358,7 @@ fun FullPlayerScreen(
                 isPlaying = isActivelyPlaying,
                 ambientGlow = customization.ambientGlow,
                 widthFraction = artworkWidthFraction,
-                playbackPositionMs = smoothPosMs,
+                playbackPositionMs = playbackState.positionMs,
                 maxVideoHeight = maxVideoHeight,
                 videoEnabled = videoEnabled,
                 startInVideoMode = startInVideoMode,
